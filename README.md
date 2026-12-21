@@ -144,6 +144,8 @@ Este projeto utiliza um conjunto robusto de tecnologias modernas:
    | `OPENAI_API_KEY` | — | Sem ela, o relatório de IA retorna um exemplo |
    | `OPENAI_MODEL` | — | Modelo do relatório de IA (padrão: `gpt-4o-mini`) |
    | `CRON_SECRET` | ✅ (produção) | Protege a rota `/api/keepalive`; sem ela a rota fica bloqueada e o Supabase pode pausar |
+   | `MCP_API_KEY` | — | Chave pessoal do conector do Claude (mínimo de 32 caracteres); sem ela a rota `/api/mcp` fica bloqueada |
+   | `MCP_USER_ID` | — | ID no Clerk (`user_...`) do dono dessa chave |
 
    As variáveis são validadas em `app/_lib/env.ts`; se faltar alguma, o servidor avisa no log ao iniciar.
 
@@ -169,6 +171,16 @@ Este projeto utiliza um conjunto robusto de tecnologias modernas:
   ```
 
 - O botão "Gerenciar Plano" abre o portal do cliente do Stripe, que precisa ter uma configuração salva em *Settings → Billing → Customer portal*.
+
+### Conector do Claude (opcional)
+
+Permite criar e listar transações conversando com o Claude, só na conta de `MCP_USER_ID`.
+
+1. Gere a chave: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
+2. Defina `MCP_API_KEY` e `MCP_USER_ID` (Clerk > Users > User ID) na Vercel e faça um novo deploy.
+3. No Claude (web ou desktop), adicione um conector personalizado com a URL `https://<seu-dominio>/api/mcp`, autenticação por API key, enviada como `Authorization: Bearer`.
+
+Quem tiver a chave cria e lê transações dessa conta. Para revogar, troque `MCP_API_KEY` e faça um novo deploy.
 
 ## 🧑‍💻 Scripts
 

@@ -1,16 +1,15 @@
 "use server";
 
-import {
-  FREE_PLAN_MONTHLY_TRANSACTIONS_LIMIT,
-  canUserAddTransaction,
-} from "@/app/_data/can-user-add-transaction";
+import { canUserAddTransaction } from "@/app/_data/can-user-add-transaction";
 import { getUserSubscription } from "@/app/_data/get-user-subscription";
 import { ActionError, runAction } from "@/app/_lib/action-result";
 import { getBudgetAlert } from "@/app/_lib/budgets/alert";
 import { db } from "@/app/_lib/prisma";
 import { generateDueRecurringTransactions } from "@/app/_lib/recurring/generate";
-import { buildInstallments } from "@/app/_lib/installments/split";
-import { randomUUID } from "node:crypto";
+import {
+  FREE_PLAN_LIMIT_MESSAGE,
+  createTransaction,
+} from "@/app/_lib/transactions/create";
 import { auth } from "@clerk/nextjs/server";
 import {
   TransactionCategory,
@@ -68,44 +67,17 @@ export const upsertTransaction = async ({
     } else {
       // O limite do plano grátis precisa valer no servidor, não só na interface.
       if (!(await canUserAddTransaction())) {
-        throw new ActionError(
-          `Você atingiu o limite de ${FREE_PLAN_MONTHLY_TRANSACTIONS_LIMIT} transações deste mês. Assine o Premium para ter transações ilimitadas.`,
-        );
+        throw new ActionError(FREE_PLAN_LIMIT_MESSAGE);
       }
 
       if (installmentCount > 1) {
-        if (
-          data.type !== TransactionType.EXPENSE ||
-          data.paymentMethod !== TransactionPaymentMethod.CREDIT_CARD
-        ) {
-          throw new ActionError(
-            "O parcelamento é só para despesas no cartão de crédito.",
-          );
-        }
-
         if (repeatMonthly) {
           throw new ActionError(
             "Uma compra parcelada não pode se repetir todo mês.",
           );
         }
 
-        // Todas as parcelas de uma vez, ligadas pelo mesmo grupo. No limite
-        // do plano grátis a compra conta como 1 (ver getCurrentMonthTransactions).
-        const installmentGroupId = randomUUID();
-
-        await db.transaction.createMany({
-          data: buildInstallments({
-            name: data.name,
-            total: data.amount,
-            count: installmentCount,
-            firstDate: data.date,
-          }).map((installment) => ({
-            ...data,
-            ...installment,
-            userId,
-            installmentGroupId,
-          })),
-        });
+        await createTransaction(userId, data, installmentCount);
       } else if (repeatMonthly) {
         const { hasPremiumPlan } = await getUserSubscription();
 
@@ -134,9 +106,7 @@ export const upsertTransaction = async ({
         // Se a data informada for de um mês passado, preenche até o mês atual.
         await generateDueRecurringTransactions(userId);
       } else {
-        await db.transaction.create({
-          data: { ...data, userId },
-        });
+        await createTransaction(userId, data);
       }
     }
 
