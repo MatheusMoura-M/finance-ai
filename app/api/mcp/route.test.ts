@@ -1,0 +1,258 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  canUserIdAddTransaction: vi.fn(),
+  getBudgetAlert: vi.fn(),
+  create: vi.fn(),
+  createMany: vi.fn(),
+  findMany: vi.fn(),
+}));
+
+vi.mock("@/app/_data/can-user-add-transaction", () => ({
+  FREE_PLAN_MONTHLY_TRANSACTIONS_LIMIT: 10,
+  canUserIdAddTransaction: mocks.canUserIdAddTransaction,
+}));
+vi.mock("@/app/_lib/budgets/alert", () => ({
+  getBudgetAlert: mocks.getBudgetAlert,
+}));
+vi.mock("@/app/_lib/prisma", () => ({
+  db: {
+    transaction: {
+      create: mocks.create,
+      createMany: mocks.createMany,
+      findMany: mocks.findMany,
+    },
+  },
+}));
+
+import { POST } from "./route";
+
+const API_KEY = "chave-de-teste-com-mais-de-32-caracteres";
+
+const beer = {
+  name: "Cerveja no supermercado",
+  amount: 8,
+  type: "EXPENSE",
+  category: "ENTERTAINMENT",
+  paymentMethod: "PIX",
+};
+
+const post = (
+  method: string,
+  params: object = {},
+  key: string | null = API_KEY,
+) =>
+  POST(
+    new Request("http://localhost/api/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(key === null ? {} : { authorization: `Bearer ${key}` }),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    }),
+  );
+
+/** A resposta pode vir como JSON puro ou como um evento SSE. */
+const readMessage = async (response: Response) => {
+  const body = await response.text();
+  const event = body.split("\n").find((line) => line.startsWith("data: {"));
+
+  return JSON.parse(event ? event.slice("data: ".length) : body);
+};
+
+const callTool = async (name: string, args: object) =>
+  readMessage(await post("tools/call", { name, arguments: args }));
+
+describe("/api/mcp", () => {
+  beforeEach(() => {
+    vi.stubEnv("MCP_API_KEY", API_KEY);
+    vi.stubEnv("MCP_USER_ID", "user_dono");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.canUserIdAddTransaction.mockResolvedValue(true);
+    mocks.getBudgetAlert.mockResolvedValue(null);
+    mocks.create.mockResolvedValue({});
+    mocks.createMany.mockResolvedValue({ count: 0 });
+    mocks.findMany.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  describe("chave", () => {
+    it.each([
+      ["sem MCP_API_KEY", "MCP_API_KEY", ""],
+      ["com chave curta demais", "MCP_API_KEY", "curta"],
+      ["sem MCP_USER_ID", "MCP_USER_ID", ""],
+    ])("fica bloqueada (503) %s", async (_, name, value) => {
+      vi.stubEnv(name, value);
+
+      const response = await post("tools/list", {}, value || API_KEY);
+
+      expect(response.status).toBe(503);
+    });
+
+    it.each([
+      ["sem chave", null],
+      ["com chave errada", "outra-chave-com-mais-de-32-caracteres-aqui"],
+      ["com parte da chave", API_KEY.slice(0, -1)],
+    ])("recusa (401) %s, sem tocar no banco", async (_, key) => {
+      const response = await post(
+        "tools/call",
+        { name: "criar_transacao", arguments: beer },
+        key,
+      );
+
+      expect(response.status).toBe(401);
+      expect(mocks.create).not.toHaveBeenCalled();
+    });
+  });
+
+  it("oferece só criar e listar", async () => {
+    const { result } = await readMessage(await post("tools/list"));
+
+    expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual([
+      "criar_transacao",
+      "listar_transacoes",
+    ]);
+  });
+
+  describe("criar_transacao", () => {
+    it("cria na conta do dono da chave, mesmo se o cliente mandar outro userId", async () => {
+      const { result } = await callTool("criar_transacao", {
+        ...beer,
+        date: "2026-12-21",
+        userId: "user_invasor",
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain("Cerveja no supermercado");
+      expect(result.content[0].text).toContain("21/12/2026");
+      expect(mocks.canUserIdAddTransaction).toHaveBeenCalledWith("user_dono");
+      expect(mocks.create).toHaveBeenCalledWith({
+        data: {
+          ...beer,
+          date: new Date(2026, 11, 21, 12),
+          userId: "user_dono",
+        },
+      });
+    });
+
+    it("sem data usa o dia de São Paulo, mesmo quando em UTC já é amanhã", async () => {
+      vi.useFakeTimers({
+        now: new Date("2026-12-22T01:30:00Z"),
+        toFake: ["Date"],
+      });
+
+      await callTool("criar_transacao", beer);
+
+      expect(mocks.create.mock.calls[0][0].data.date).toEqual(
+        new Date(2026, 11, 21, 12),
+      );
+    });
+
+    it("respeita o limite do plano grátis", async () => {
+      mocks.canUserIdAddTransaction.mockResolvedValue(false);
+
+      const { result } = await callTool("criar_transacao", beer);
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("limite de 10 transações");
+      expect(mocks.create).not.toHaveBeenCalled();
+    });
+
+    it("parcela no cartão de crédito", async () => {
+      const { result } = await callTool("criar_transacao", {
+        ...beer,
+        amount: 100,
+        paymentMethod: "CREDIT_CARD",
+        installments: 3,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mocks.createMany.mock.calls[0][0].data).toHaveLength(3);
+    });
+
+    it("recusa parcelar fora do cartão de crédito", async () => {
+      const { result } = await callTool("criar_transacao", {
+        ...beer,
+        installments: 3,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(mocks.createMany).not.toHaveBeenCalled();
+    });
+
+    it("avisa quando a categoria passa do orçamento", async () => {
+      mocks.getBudgetAlert.mockResolvedValue({
+        category: "ENTERTAINMENT",
+        spent: 210,
+        budget: 200,
+      });
+
+      const { result } = await callTool("criar_transacao", beer);
+
+      expect(result.content[0].text).toContain(
+        "Entretenimento passou do orçamento",
+      );
+    });
+
+    it.each([8.1, 0.07, 19.99, 1234.56, 99999999.99])(
+      "aceita o valor %s",
+      async (amount) => {
+        await callTool("criar_transacao", { ...beer, amount });
+
+        expect(mocks.create.mock.calls[0][0].data.amount).toBe(amount);
+      },
+    );
+
+    it.each([
+      ["valor zero", { amount: 0 }],
+      ["valor negativo", { amount: -8 }],
+      ["fração de centavo", { amount: 8.005 }],
+      ["valor que não cabe no banco", { amount: 100_000_000 }],
+      ["data que não existe", { date: "2026-02-30" }],
+      ["ano com zeros à esquerda", { date: "0026-12-21" }],
+      ["ano distante demais", { date: "2126-12-21" }],
+      ["categoria desconhecida", { category: "CERVEJA" }],
+      ["nome em branco", { name: "   " }],
+    ])("recusa %s", async (_, override) => {
+      const { result, error } = await callTool("criar_transacao", {
+        ...beer,
+        ...override,
+      });
+
+      expect(result?.isError || error).toBeTruthy();
+      expect(mocks.create).not.toHaveBeenCalled();
+    });
+
+    it("em erro inesperado, não expõe o erro e manda conferir antes de repetir", async () => {
+      mocks.create.mockRejectedValue(new Error("senha do banco no erro"));
+
+      const { result } = await callTool("criar_transacao", beer);
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).not.toContain("senha");
+      expect(result.content[0].text).not.toContain("Tente novamente");
+      expect(result.content[0].text).toContain("listar_transacoes");
+    });
+  });
+
+  it("lista só as transações do dono da chave", async () => {
+    mocks.findMany.mockResolvedValue([
+      { ...beer, date: new Date("2026-12-21T15:00:00Z") },
+    ]);
+
+    const { result } = await callTool("listar_transacoes", { limit: 5 });
+
+    expect(mocks.findMany).toHaveBeenCalledWith({
+      where: { userId: "user_dono" },
+      orderBy: { createdAt: "desc" },
+      take: 5,
+    });
+    expect(result.content[0].text).toMatch(/^21\/12\/2026 \| Cerveja/);
+  });
+});
