@@ -32,13 +32,12 @@ const toMonthTotals = (
   };
 };
 
-export const getDashboard = async (month: string, year: number) => {
-  const { userId } = await auth();
-
-  if (!userId) {
-    throw new Error("Unauthorized");
-  }
-
+/** Números do mês de um usuário já identificado (site e conector do Claude). */
+export const getDashboardByUserId = async (
+  userId: string,
+  month: string,
+  year: number,
+) => {
   const where = {
     userId,
     date: getMonthDateRange(month, year),
@@ -126,4 +125,15 @@ export const getDashboard = async (month: string, year: number) => {
     lastTransactions: JSON.parse(JSON.stringify(lastTransactions)),
     previousMonth: { ...previousMonth, ...previous },
   };
+};
+
+/** O mesmo, para o usuário logado. */
+export const getDashboard = async (month: string, year: number) => {
+  const { userId } = await auth();
+
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+
+  return await getDashboardByUserId(userId, month, year);
 };

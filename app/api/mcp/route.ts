@@ -4,7 +4,7 @@ import { createMcpHandler } from "@modelcontextprotocol/server";
 import { NextResponse } from "next/server";
 
 /**
- * Conector do Claude (MCP): cria e lista transações por conversa. Protegido
+ * Conector do Claude (MCP): cuida das transações por conversa. Protegido
  * por uma chave por pessoa, que só acessa a conta do dono (ver mcp/auth.ts).
  */
 

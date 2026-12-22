@@ -1,113 +1,65 @@
 import {
-  TRANSACTION_CATEGORY_LABELS,
-  TRANSACTION_PAYMENT_METHOD_LABELS,
-  TRANSACTION_TYPE_OPTIONS,
-} from "@/app/_constants/transactions";
-import { canUserIdAddTransaction } from "@/app/_data/can-user-add-transaction";
-import {
-  ActionError,
   ActionResult,
   UNEXPECTED_ERROR_MESSAGE,
   runAction,
 } from "@/app/_lib/action-result";
-import { getBudgetAlert } from "@/app/_lib/budgets/alert";
-import { MAX_INSTALLMENTS } from "@/app/_lib/installments/split";
-import { db } from "@/app/_lib/prisma";
-import { occurrenceDate } from "@/app/_lib/recurring/occurrences";
-import {
-  FREE_PLAN_LIMIT_MESSAGE,
-  createTransaction,
-} from "@/app/_lib/transactions/create";
-import { formatCurrency } from "@/app/_utils/currency";
 import { McpServer } from "@modelcontextprotocol/server";
 import {
-  TransactionCategory,
-  TransactionPaymentMethod,
-  TransactionType,
-} from "@prisma/client";
-import { formatInTimeZone } from "date-fns-tz";
-import { z } from "zod";
+  addRecurring,
+  listRecurring,
+  stopRecurring,
+  updateRecurring,
+} from "./recurring";
+import {
+  createRecurringInput,
+  createTransactionInput,
+  deleteRecurringInput,
+  deleteTransactionInput,
+  listTransactionsInput,
+  monthSummaryInput,
+  updateRecurringInput,
+  updateTransactionInput,
+} from "./schemas";
+import { getMonthSummary } from "./summary";
+import {
+  addTransaction,
+  listTransactions,
+  removeTransaction,
+  updateTransaction,
+} from "./transactions";
 
-const USER_TIME_ZONE = "America/Sao_Paulo";
-/** Maior valor que cabe na coluna Decimal(10, 2). */
-const MAX_AMOUNT = 99_999_999.99;
-const MAX_NAME_LENGTH = 100;
-const MIN_YEAR = 2000;
-const MAX_YEARS_AHEAD = 5;
 /**
  * Num erro inesperado a gravação pode ter acontecido (ex.: a conexão caiu logo
- * depois). "Tente novamente" faria o Claude duplicar a transação.
+ * depois). "Tente novamente" faria o Claude repetir a alteração.
  */
-const UNCERTAIN_CREATION_MESSAGE =
-  "Erro inesperado: não dá para saber se a transação foi criada. Confira com listar_transacoes antes de tentar de novo.";
-const DEFAULT_LIST_SIZE = 10;
-const MAX_LIST_SIZE = 50;
+const UNCERTAIN_CHANGE_MESSAGE =
+  "Erro inesperado: não dá para saber se a alteração foi feita. Confira com listar_transacoes ou listar_contas_fixas antes de tentar de novo.";
 
-const TYPE_LABELS = Object.fromEntries(
-  TRANSACTION_TYPE_OPTIONS.map(({ value, label }) => [value, label]),
-);
-
-const describeOptions = (labels: Record<string, string>) =>
-  Object.entries(labels)
-    .map(([value, label]) => `${value} = ${label}`)
-    .join("; ");
-
-const isReasonableYear = (day: string) => {
-  const year = Number(day.slice(0, 4));
-
-  return year >= MIN_YEAR && year <= new Date().getFullYear() + MAX_YEARS_AHEAD;
+/** Cria algo novo: repetir a chamada pode duplicar. */
+const CREATES = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
 };
 
-const createTransactionInput = z.object({
-  name: z
-    .string()
-    .trim()
-    .min(1)
-    .max(MAX_NAME_LENGTH)
-    .describe('Nome curto da transação, ex.: "Cerveja no supermercado".'),
-  amount: z
-    .number()
-    .positive()
-    .max(MAX_AMOUNT)
-    .multipleOf(0.01)
-    .describe(
-      "Valor total em reais. Em compra parcelada, a soma das parcelas.",
-    ),
-  type: z.enum(TransactionType).describe(describeOptions(TYPE_LABELS)),
-  category: z
-    .enum(TransactionCategory)
-    .describe(describeOptions(TRANSACTION_CATEGORY_LABELS)),
-  paymentMethod: z
-    .enum(TransactionPaymentMethod)
-    .describe(describeOptions(TRANSACTION_PAYMENT_METHOD_LABELS)),
-  date: z.iso
-    .date()
-    .refine(isReasonableYear, "Ano fora do intervalo aceito.")
-    .optional()
-    .describe(
-      "Data no formato AAAA-MM-DD. Omita quando for hoje: o servidor usa a data de São Paulo.",
-    ),
-  installments: z
-    .number()
-    .int()
-    .min(1)
-    .max(MAX_INSTALLMENTS)
-    .default(1)
-    .describe("Número de parcelas; só para despesa no cartão de crédito."),
-});
+/** Muda ou apaga algo que já existe. */
+const CHANGES = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 
-const listTransactionsInput = z.object({
-  limit: z.number().int().min(1).max(MAX_LIST_SIZE).default(DEFAULT_LIST_SIZE),
-});
-
-const formatDate = (date: Date) =>
-  formatInTimeZone(date, USER_TIME_ZONE, "dd/MM/yyyy");
-
-/** Meio-dia, para o dia não mudar entre o fuso do servidor e o do Brasil. */
-const parseDay = (day: string) => {
-  const [year, month, dayOfMonth] = day.split("-").map(Number);
-
-  return occurrenceDate(year, month, dayOfMonth);
+/**
+ * Consulta. Não é "só leitura" porque antes lança as contas fixas vencidas,
+ * como o site faz ao abrir; repetir não lança de novo.
+ */
+const READS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
 };
 
 const toToolResult = (result: ActionResult<string>) => ({
@@ -120,68 +72,23 @@ const toToolResult = (result: ActionResult<string>) => ({
   isError: !result.success,
 });
 
-const addTransaction = async (
-  userId: string,
-  { date, installments, ...fields }: z.infer<typeof createTransactionInput>,
-) => {
-  // O limite do plano grátis vale aqui também, como no site.
-  if (!(await canUserIdAddTransaction(userId))) {
-    throw new ActionError(FREE_PLAN_LIMIT_MESSAGE);
-  }
+const runQuery = async (action: () => Promise<string>) =>
+  toToolResult(await runAction(action));
 
-  const data = {
-    ...fields,
-    date: parseDay(
-      date ?? formatInTimeZone(new Date(), USER_TIME_ZONE, "yyyy-MM-dd"),
-    ),
-  };
+const runChange = async (action: () => Promise<string>) => {
+  const result = await runAction(action);
 
-  await createTransaction(userId, data, installments);
-
-  const alert = await getBudgetAlert(userId, data);
-
-  return [
-    `Transação criada: ${data.name}`,
-    `Valor: ${formatCurrency(data.amount)}${installments > 1 ? ` em ${installments}x` : ""}`,
-    `Data: ${formatDate(data.date)}`,
-    `Tipo: ${TYPE_LABELS[data.type]}`,
-    `Categoria: ${TRANSACTION_CATEGORY_LABELS[data.category]}`,
-    `Pagamento: ${TRANSACTION_PAYMENT_METHOD_LABELS[data.paymentMethod]}`,
-    ...(alert
-      ? [
-          `Aviso: ${TRANSACTION_CATEGORY_LABELS[alert.category]} passou do orçamento do mês (${formatCurrency(alert.spent)} de ${formatCurrency(alert.budget)}).`,
-        ]
-      : []),
-  ].join("\n");
-};
-
-const listTransactions = async (userId: string, limit: number) => {
-  const transactions = await db.transaction.findMany({
-    where: { userId },
-    orderBy: { createdAt: "desc" },
-    take: limit,
-  });
-
-  if (transactions.length === 0) return "Nenhuma transação cadastrada.";
-
-  return transactions
-    .map((transaction) =>
-      [
-        formatDate(transaction.date),
-        transaction.name,
-        formatCurrency(Number(transaction.amount)),
-        TYPE_LABELS[transaction.type],
-        TRANSACTION_CATEGORY_LABELS[transaction.category],
-        TRANSACTION_PAYMENT_METHOD_LABELS[transaction.paymentMethod],
-      ].join(" | "),
-    )
-    .join("\n");
+  return toToolResult(
+    !result.success && result.error === UNEXPECTED_ERROR_MESSAGE
+      ? { success: false, error: UNCERTAIN_CHANGE_MESSAGE }
+      : result,
+  );
 };
 
 /** Servidor MCP preso a um único usuário: o dono da chave. */
 export const createFinanceMcpServer = (userId: string) => {
   const server = new McpServer(
-    { name: "finance-ai", version: "1.0.0" },
+    { name: "finance-ai", version: "1.1.0" },
     // As ferramentas são fixas: sem isto o servidor anuncia avisos de mudança
     // que nunca envia, e um cliente inscrito seguraria a função aberta.
     { capabilities: { tools: { listChanged: false } } },
@@ -192,37 +99,106 @@ export const createFinanceMcpServer = (userId: string) => {
     {
       title: "Criar transação",
       description:
-        "Cria uma transação na conta do usuário no Finance AI. Se o valor ou a forma de pagamento não foi dito, pergunte antes de criar; a categoria pode ser deduzida. Se a chamada falhar com erro inesperado ou sem resposta, use listar_transacoes antes de repetir, para não duplicar.",
+        "Cria uma transação na conta do usuário no Finance AI. Se o valor ou a forma de pagamento não foi dito, pergunte antes de criar; a categoria pode ser deduzida. Para algo que se repete todo mês, use criar_conta_fixa. Se a chamada falhar com erro inesperado ou sem resposta, use listar_transacoes antes de repetir, para não duplicar.",
       inputSchema: createTransactionInput,
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
+      annotations: CREATES,
     },
-    async (input) => {
-      const result = await runAction(() => addTransaction(userId, input));
-
-      return toToolResult(
-        !result.success && result.error === UNEXPECTED_ERROR_MESSAGE
-          ? { success: false, error: UNCERTAIN_CREATION_MESSAGE }
-          : result,
-      );
-    },
+    (input) => runChange(() => addTransaction(userId, input)),
   );
 
   server.registerTool(
     "listar_transacoes",
     {
-      title: "Listar últimas transações",
+      title: "Listar transações",
       description:
-        "Lista as transações cadastradas mais recentemente no Finance AI, da mais nova para a mais antiga. Não altera nada.",
+        "Lista transações do Finance AI, da cadastrada por último para a mais antiga, com o id de cada uma. Filtra por nome, mês e categoria. Para totais do mês, use resumo_do_mes. Antes de listar, lança as contas fixas que já venceram no mês, como o site faz ao abrir.",
       inputSchema: listTransactionsInput,
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: READS,
     },
-    async ({ limit }) =>
-      toToolResult(await runAction(() => listTransactions(userId, limit))),
+    (input) => runQuery(() => listTransactions(userId, input)),
+  );
+
+  server.registerTool(
+    "corrigir_transacao",
+    {
+      title: "Corrigir transação",
+      description:
+        "Muda só os campos informados de uma transação existente. Ache o id com listar_transacoes; se mais de uma combinar com o pedido, pergunte qual é.",
+      inputSchema: updateTransactionInput,
+      annotations: CHANGES,
+    },
+    (input) => runChange(() => updateTransaction(userId, input)),
+  );
+
+  server.registerTool(
+    "apagar_transacao",
+    {
+      title: "Apagar transação",
+      description:
+        "Apaga uma transação de vez; não dá para desfazer. Antes, ache o id com listar_transacoes, mostre nome, valor e data ao usuário e espere a confirmação. Em compra parcelada, pergunte se é só a parcela ou todas.",
+      inputSchema: deleteTransactionInput,
+      annotations: CHANGES,
+    },
+    (input) => runChange(() => removeTransaction(userId, input)),
+  );
+
+  server.registerTool(
+    "resumo_do_mes",
+    {
+      title: "Resumo do mês",
+      description:
+        "Receitas, despesas, investimentos e saldo de um mês, com o gasto de cada categoria e quanto falta do orçamento. Conta tudo o que está cadastrado no mês, inclusive com data futura. Antes de somar, lança as contas fixas que já venceram no mês, como o site faz ao abrir.",
+      inputSchema: monthSummaryInput,
+      annotations: READS,
+    },
+    (input) => runQuery(() => getMonthSummary(userId, input)),
+  );
+
+  server.registerTool(
+    "criar_conta_fixa",
+    {
+      title: "Criar conta fixa",
+      description:
+        "Cadastra algo que se repete todo mês, como aluguel, salário ou assinatura (só Plano Premium). Já lança a primeira data; se ela for de meses atrás (até 24), lança também os meses até o atual. Se não ficou claro a partir de quando vale, pergunte.",
+      inputSchema: createRecurringInput,
+      annotations: CREATES,
+    },
+    (input) => runChange(() => addRecurring(userId, input)),
+  );
+
+  server.registerTool(
+    "listar_contas_fixas",
+    {
+      title: "Listar contas fixas",
+      description:
+        "Lista o que se repete todo mês, com o id de cada conta fixa.",
+      annotations: READS,
+    },
+    () => runQuery(() => listRecurring(userId)),
+  );
+
+  server.registerTool(
+    "corrigir_conta_fixa",
+    {
+      title: "Corrigir conta fixa",
+      description:
+        "Muda só os campos informados de uma conta fixa, valendo para os próximos meses. Ache o id com listar_contas_fixas.",
+      inputSchema: updateRecurringInput,
+      annotations: CHANGES,
+    },
+    (input) => runChange(() => updateRecurring(userId, input)),
+  );
+
+  server.registerTool(
+    "parar_conta_fixa",
+    {
+      title: "Parar conta fixa",
+      description:
+        "Encerra uma conta fixa: ela deixa de ser lançada nos próximos meses e o que já foi lançado continua. Ache o id com listar_contas_fixas e confirme com o usuário antes.",
+      inputSchema: deleteRecurringInput,
+      annotations: CHANGES,
+    },
+    (input) => runChange(() => stopRecurring(userId, input)),
   );
 
   return server;
