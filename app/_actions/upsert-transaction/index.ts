@@ -5,7 +5,10 @@ import { getUserSubscription } from "@/app/_data/get-user-subscription";
 import { ActionError, runAction } from "@/app/_lib/action-result";
 import { getBudgetAlert } from "@/app/_lib/budgets/alert";
 import { db } from "@/app/_lib/prisma";
-import { generateDueRecurringTransactions } from "@/app/_lib/recurring/generate";
+import {
+  RECURRING_PREMIUM_MESSAGE,
+  createRecurringTransaction,
+} from "@/app/_lib/recurring/create";
 import {
   FREE_PLAN_LIMIT_MESSAGE,
   createTransaction,
@@ -82,29 +85,10 @@ export const upsertTransaction = async ({
         const { hasPremiumPlan } = await getUserSubscription();
 
         if (!hasPremiumPlan) {
-          throw new ActionError(
-            "Repetir todo mês é um recurso do Plano Premium.",
-          );
+          throw new ActionError(RECURRING_PREMIUM_MESSAGE);
         }
 
-        // Cria a recorrência já com a transação deste mês ligada a ela.
-        await db.recurringTransaction.create({
-          data: {
-            userId,
-            name: data.name,
-            type: data.type,
-            amount: data.amount,
-            category: data.category,
-            paymentMethod: data.paymentMethod,
-            dayOfMonth: data.date.getDate(),
-            startDate: data.date,
-            lastGeneratedAt: data.date,
-            transactions: { create: { ...data, userId } },
-          },
-        });
-
-        // Se a data informada for de um mês passado, preenche até o mês atual.
-        await generateDueRecurringTransactions(userId);
+        await createRecurringTransaction(userId, data);
       } else {
         await createTransaction(userId, data);
       }

@@ -175,7 +175,7 @@ Este projeto utiliza um conjunto robusto de tecnologias modernas:
 
 ### Conector do Claude (opcional)
 
-Permite criar e listar transações conversando com o Claude, só na conta do dono da chave.
+Permite usar o Finance AI conversando com o Claude, só na conta do dono da chave: criar, listar, corrigir e apagar transações, ver o resumo do mês com o orçamento e cuidar das contas fixas (criar conta fixa é Premium).
 
 1. Gere a chave: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
 2. Defina `MCP_API_KEY` e `MCP_USER_ID` (Clerk > Users > User ID) na Vercel e faça um novo deploy.
@@ -183,7 +183,7 @@ Permite criar e listar transações conversando com o Claude, só na conta do do
 
 Para outra pessoa usar, gere **outra** chave e defina `MCP_API_KEY_2` e `MCP_USER_ID_2` (depois `_3`). Cada pessoa adiciona o conector na própria conta do Claude, com a própria chave. Chave ou User ID repetido em duas contas é recusado.
 
-Quem tiver a chave cria e lê transações dessa conta. Para revogar, troque a chave daquela pessoa e faça um novo deploy.
+Quem tiver a chave lê, cria, altera e apaga transações dessa conta. Para revogar, troque a chave daquela pessoa e faça um novo deploy.
 
 ## 🧑‍💻 Scripts
 

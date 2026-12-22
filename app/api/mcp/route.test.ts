@@ -6,11 +6,36 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   createMany: vi.fn(),
   findMany: vi.fn(),
+  findFirst: vi.fn(),
+  updateMany: vi.fn(),
+  deleteMany: vi.fn(),
+  recurring: {
+    create: vi.fn(),
+    findMany: vi.fn(),
+    findFirst: vi.fn(),
+    updateMany: vi.fn(),
+    deleteMany: vi.fn(),
+  },
 }));
 
 vi.mock("@/app/_data/can-user-add-transaction", () => ({
   FREE_PLAN_MONTHLY_TRANSACTIONS_LIMIT: 10,
   canUserIdAddTransaction: mocks.canUserIdAddTransaction,
+}));
+vi.mock("@/app/_data/ensure-recurring-transactions", () => ({
+  ensureRecurringTransactionsByUserId: async () => true,
+}));
+vi.mock("@/app/_data/get-user-subscription", () => ({
+  getSubscriptionByUserId: async () => ({ hasPremiumPlan: true }),
+}));
+vi.mock("@/app/_data/get-dashboard", () => ({
+  getDashboardByUserId: async () => ({
+    totalExpensePerCategory: [],
+    previousMonth: {},
+  }),
+}));
+vi.mock("@/app/_lib/budgets/queries", () => ({
+  getBudgetsForMonth: async () => ({ effective: {} }),
 }));
 vi.mock("@/app/_lib/budgets/alert", () => ({
   getBudgetAlert: mocks.getBudgetAlert,
@@ -21,7 +46,11 @@ vi.mock("@/app/_lib/prisma", () => ({
       create: mocks.create,
       createMany: mocks.createMany,
       findMany: mocks.findMany,
+      findFirst: mocks.findFirst,
+      updateMany: mocks.updateMany,
+      deleteMany: mocks.deleteMany,
     },
+    recurringTransaction: mocks.recurring,
   },
 }));
 
@@ -133,7 +162,10 @@ describe("/api/mcp", () => {
 
       expect(mocks.canUserIdAddTransaction.mock.calls).toEqual([[userId]]);
       expect(mocks.create.mock.calls[0][0].data.userId).toBe(userId);
-      expect(mocks.findMany.mock.calls[0][0].where).toEqual({ userId });
+      // Uma busca de duplicada (ao criar) e uma da listagem.
+      expect(
+        mocks.findMany.mock.calls.map(([{ where }]) => where.userId),
+      ).toEqual([userId, userId]);
     });
 
     it("recusa chave que não é de ninguém", async () => {
@@ -184,13 +216,89 @@ describe("/api/mcp", () => {
     );
   });
 
-  it("oferece só criar e listar", async () => {
+  it("oferece só as ações previstas", async () => {
     const { result } = await readMessage(await post("tools/list"));
 
     expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual([
       "criar_transacao",
       "listar_transacoes",
+      "corrigir_transacao",
+      "apagar_transacao",
+      "resumo_do_mes",
+      "criar_conta_fixa",
+      "listar_contas_fixas",
+      "corrigir_conta_fixa",
+      "parar_conta_fixa",
     ]);
+  });
+
+  describe("cada ferramenta chama a ação certa, na conta do dono da chave", () => {
+    const id = "6f1c2b9e-3a4d-4c5e-8f7a-1b2c3d4e5f60";
+    const saved = { ...beer, id, date: new Date(), dayOfMonth: 5 };
+
+    beforeEach(() => {
+      mocks.findFirst.mockResolvedValue(saved);
+      mocks.updateMany.mockResolvedValue({ count: 1 });
+      mocks.deleteMany.mockResolvedValue({ count: 1 });
+      mocks.recurring.create.mockResolvedValue({});
+      mocks.recurring.findMany.mockResolvedValue([]);
+      mocks.recurring.findFirst.mockResolvedValue(saved);
+      mocks.recurring.updateMany.mockResolvedValue({ count: 1 });
+      mocks.recurring.deleteMany.mockResolvedValue({ count: 1 });
+    });
+
+    it.each([
+      [
+        "corrigir_transacao",
+        { id, amount: 9 },
+        "Transação corrigida",
+        mocks.updateMany,
+      ],
+      ["apagar_transacao", { id }, "Transação apagada", mocks.deleteMany],
+      [
+        "corrigir_conta_fixa",
+        { id, amount: 9 },
+        "Conta fixa corrigida",
+        mocks.recurring.updateMany,
+      ],
+      [
+        "parar_conta_fixa",
+        { id },
+        "Conta fixa encerrada",
+        mocks.recurring.deleteMany,
+      ],
+      [
+        "listar_contas_fixas",
+        {},
+        "Nenhuma conta fixa",
+        mocks.recurring.findMany,
+      ],
+    ])("%s", async (tool, args, text, query) => {
+      const { result } = await callTool(tool, args);
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain(text);
+      expect(query.mock.calls[0][0].where.userId).toBe("user_dono");
+    });
+
+    it("criar_conta_fixa", async () => {
+      const today = new Date().toISOString().slice(0, 10);
+      const { result } = await callTool("criar_conta_fixa", {
+        ...beer,
+        date: today,
+      });
+
+      expect(result.content[0].text).toContain("Conta fixa criada");
+      expect(mocks.recurring.create.mock.calls[0][0].data.userId).toBe(
+        "user_dono",
+      );
+    });
+
+    it("resumo_do_mes", async () => {
+      const { result } = await callTool("resumo_do_mes", { month: "2026-12" });
+
+      expect(result.content[0].text).toContain("Resumo de 12/2026");
+    });
   });
 
   describe("criar_transacao", () => {
@@ -324,7 +432,7 @@ describe("/api/mcp", () => {
     expect(mocks.findMany).toHaveBeenCalledWith({
       where: { userId: "user_dono" },
       orderBy: { createdAt: "desc" },
-      take: 5,
+      take: 6,
     });
     expect(result.content[0].text).toMatch(/^21\/12\/2026 \| Cerveja/);
   });
