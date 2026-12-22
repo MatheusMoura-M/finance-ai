@@ -25,9 +25,13 @@ const serverEnvSchema = z.object({
   OPENAI_MODEL: optional,
   // Sem CRON_SECRET a rota /api/keepalive fica bloqueada (responde 503).
   CRON_SECRET: optional,
-  // Conector do Claude (/api/mcp): sem as duas a rota responde 503.
+  // Conector do Claude (/api/mcp): um par por pessoa. Sem nenhum, responde 503.
   MCP_API_KEY: optional,
   MCP_USER_ID: optional,
+  MCP_API_KEY_2: optional,
+  MCP_USER_ID_2: optional,
+  MCP_API_KEY_3: optional,
+  MCP_USER_ID_3: optional,
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
