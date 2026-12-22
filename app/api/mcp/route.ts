@@ -5,7 +5,7 @@ import { NextResponse } from "next/server";
 
 /**
  * Conector do Claude (MCP): cria e lista transações por conversa. Protegido
- * por uma chave pessoal (MCP_API_KEY) que só acessa a conta de MCP_USER_ID.
+ * por uma chave por pessoa, que só acessa a conta do dono (ver mcp/auth.ts).
  */
 
 export const dynamic = "force-dynamic";
@@ -18,7 +18,7 @@ const handler = async (request: Request) => {
   // Fechada por padrão, como /api/keepalive.
   if (auth.status === "not-configured") {
     console.error(
-      "[mcp] MCP_API_KEY (mínimo de 32 caracteres) ou MCP_USER_ID não configurado: rota bloqueada.",
+      "[mcp] nenhuma conta configurada (MCP_API_KEY e MCP_USER_ID): rota bloqueada.",
     );
 
     return NextResponse.json(

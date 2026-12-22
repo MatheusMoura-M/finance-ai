@@ -29,6 +29,10 @@ import { POST } from "./route";
 
 const API_KEY = "chave-de-teste-com-mais-de-32-caracteres";
 
+const SECOND_API_KEY = "segunda-chave-com-mais-de-32-caracteres";
+
+const THIRD_API_KEY = "terceira-chave-com-mais-de-32-caracteres";
+
 const beer = {
   name: "Cerveja no supermercado",
   amount: 8,
@@ -62,8 +66,8 @@ const readMessage = async (response: Response) => {
   return JSON.parse(event ? event.slice("data: ".length) : body);
 };
 
-const callTool = async (name: string, args: object) =>
-  readMessage(await post("tools/call", { name, arguments: args }));
+const callTool = async (name: string, args: object, key = API_KEY) =>
+  readMessage(await post("tools/call", { name, arguments: args }, key));
 
 describe("/api/mcp", () => {
   beforeEach(() => {
@@ -109,6 +113,75 @@ describe("/api/mcp", () => {
       expect(response.status).toBe(401);
       expect(mocks.create).not.toHaveBeenCalled();
     });
+  });
+
+  describe("mais de uma pessoa", () => {
+    beforeEach(() => {
+      vi.stubEnv("MCP_API_KEY_2", SECOND_API_KEY);
+      vi.stubEnv("MCP_USER_ID_2", "user_segunda");
+      vi.stubEnv("MCP_API_KEY_3", THIRD_API_KEY);
+      vi.stubEnv("MCP_USER_ID_3", "user_terceira");
+    });
+
+    it.each([
+      [API_KEY, "user_dono"],
+      [SECOND_API_KEY, "user_segunda"],
+      [THIRD_API_KEY, "user_terceira"],
+    ])("a chave %s só cria e lista em %s", async (key, userId) => {
+      await callTool("criar_transacao", beer, key);
+      await callTool("listar_transacoes", {}, key);
+
+      expect(mocks.canUserIdAddTransaction.mock.calls).toEqual([[userId]]);
+      expect(mocks.create.mock.calls[0][0].data.userId).toBe(userId);
+      expect(mocks.findMany.mock.calls[0][0].where).toEqual({ userId });
+    });
+
+    it("recusa chave que não é de ninguém", async () => {
+      const response = await post("tools/list", {}, "x".repeat(40));
+
+      expect(response.status).toBe(401);
+    });
+
+    it.each([
+      ["com dono", API_KEY, "user_segunda"],
+      ["sem dono", API_KEY, ""],
+      ["com espaço sobrando", `${API_KEY} `, "user_segunda"],
+    ])(
+      "recusa chave repetida em duas contas (%s), em vez de escolher uma",
+      async (_, key, userId) => {
+        vi.stubEnv("MCP_API_KEY_2", key);
+        vi.stubEnv("MCP_USER_ID_2", userId);
+
+        expect((await post("tools/list")).status).toBe(401);
+      },
+    );
+
+    it("não aceita a segunda chave se ela apontar para o dono da primeira", async () => {
+      vi.stubEnv("MCP_USER_ID_2", "user_dono");
+
+      expect((await post("tools/list")).status).toBe(200);
+      expect((await post("tools/list", {}, SECOND_API_KEY)).status).toBe(401);
+    });
+
+    it.each([
+      ["chave curta", "MCP_API_KEY_2", "curta"],
+      ["sem dono", "MCP_USER_ID_2", ""],
+    ])(
+      "segunda conta mal configurada (%s) não entra nem derruba a primeira",
+      async (_, name, value) => {
+        vi.stubEnv(name, value);
+
+        const first = await post("tools/list");
+        const second = await post(
+          "tools/list",
+          {},
+          process.env.MCP_API_KEY_2 ?? "",
+        );
+
+        expect(first.status).toBe(200);
+        expect(second.status).toBe(401);
+      },
+    );
   });
 
   it("oferece só criar e listar", async () => {
